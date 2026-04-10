@@ -1,88 +1,198 @@
+# -*- coding: utf-8 -*-
+"""
+Main Scraper Runner - Bicycle Market Spec Benchmarking
+Menginisialisasi satu instance Selenium WebDriver dan menggunakannya
+untuk scraping Tokopedia.
+
+Teknik anti-deteksi diadaptasi dari market_intel_scraper.py yang sudah proven.
+"""
+
 import pandas as pd
 import time
+import random
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
 
-# Import fungsi scraper yang sudah dibuat
-from shopee_scraper import scrape_shopee
+# Import fungsi scraper
 from tokopedia_scraper import scrape_tokopedia
 
+
+def create_driver(headless=False):
+    """
+    Membuat instance WebDriver Chrome dengan anti-deteksi maksimal.
+    Diadaptasi dari market_intel_scraper.py (proven bekerja).
+    """
+    opts = Options()
+
+    if headless:
+        opts.add_argument("--headless=new")
+
+    opts.add_argument("--start-maximized")
+    opts.add_argument("--no-sandbox")
+    opts.add_argument("--disable-dev-shm-usage")
+    opts.add_argument("--disable-gpu")
+    opts.add_argument("--window-size=1920,1080")
+    opts.add_argument("--disable-blink-features=AutomationControlled")
+    opts.add_argument("--lang=id-ID")
+    opts.add_experimental_option("excludeSwitches", ["enable-automation"])
+    opts.add_experimental_option("useAutomationExtension", False)
+    opts.add_argument(
+        "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    )
+
+    # Selenium >= 4.6: Selenium Manager built-in (otomatis download ChromeDriver)
+    driver = webdriver.Chrome(options=opts)
+
+    # Sembunyikan tanda WebDriver dari JavaScript
+    driver.execute_cdp_cmd(
+        "Page.addScriptToEvaluateOnNewDocument",
+        {"source": "Object.defineProperty(navigator,'webdriver',{get:()=>undefined})"},
+    )
+
+    return driver
+
+
 if __name__ == "__main__":
-    # 1. Brand-Focused Keywords
-    brand_keywords = [
-        "Polygon Official Store", "Sepeda Polygon", "United Bike Official", "Sepeda United",
-        "Thrill Bicycle", "Sepeda Thrill", "Pacific Bike", "Sepeda Pacific",
-        "Genio Bike", "Sepeda Genio", "Element Bike", "Sepeda Element",
-        "Trek Bicycle", "Specialized Bike", "Giant Bike"
+    # ---- Daftar Keyword -------------------------------------------------------
+    # Brand x Category (Brand-Category Cross)
+    brand_category_keywords = [
+        "Sepeda MTB Polygon", "Sepeda MTB United", "Sepeda MTB Thrill",
+        "Sepeda MTB Pacific", "Sepeda MTB Genio",
+        "Sepeda Balap Polygon", "Road Bike United", "Road Bike Element",
+        "Road Bike Pacific", "Sepeda Balap Thrill",
+        "Sepeda Lipat United", "Sepeda Lipat Pacific", "Sepeda Lipat Element",
+        "Seli Polygon", "Sepeda Lipat Exotic",
+        "Sepeda Gravel United", "Sepeda Gravel Polygon",
+        "Sepeda Hybrid Pacific", "Sepeda Commuter Genio",
     ]
-    
-    # 2. Category-Specific Keywords
-    category_keywords = [
-        "Sepeda Gunung", "Sepeda MTB XC", "Sepeda MTB Trail", "Sepeda Hardtail",
-        "Sepeda Balap", "Road Bike Carbon", "Road Bike Disc Brake", "Endurance Road Bike",
-        "Sepeda Lipat", "Seli 20 inch", "Sepeda Lipat Alloy",
-        "Sepeda Gravel", "Sepeda Hybrid", "Commuter Bike"
+
+    # Frame Focus
+    frame_keywords = [
+        "Sepeda MTB Carbon",
+        "Road Bike Carbon Disc Brake",
+        "Sepeda Lipat Alloy Ringan",
+        "Sepeda Gravel Chromoly",
     ]
-    
-    # 3. Specification-Driven Keywords
-    spec_keywords = [
-        "Sepeda Frame Carbon", "Sepeda Frame Chromoly",
-        "Sepeda 12 Speed", "Sepeda Shimano Deore", "Sepeda Shimano 105", "Sepeda SRAM Eagle",
-        "Sepeda Hydraulic Disc Brake"
+
+    # Groupset Focus
+    groupset_keywords = [
+        "Sepeda MTB Shimano Deore",
+        "Road Bike Shimano 105",
+        "Sepeda Lipat 10 Speed",
+        "Sepeda MTB 1x12 Speed",
+        "Sepeda Gravel Shimano GRX",
     ]
-    
-    # 4. Segment & Niche Keywords
-    niche_keywords = [
-        "Sepeda Anak Lightweight", "Sepeda Wanita", "Ladies Bike",
-        "E-Bike", "Sepeda Listrik Pedal Assist", "Frame Set Sepeda"
+
+    # Brake System Focus
+    brake_keywords = [
+        "Sepeda Gunung Hydraulic Brake",
+        "Road Bike Rim Brake",
+        "Sepeda Lipat Disc Brake",
     ]
-    
-    # Gabungkan semua keyword untuk dijalankan
-    all_keywords = brand_keywords + category_keywords + spec_keywords + niche_keywords
-    
-    # --- TIPS: Jika ingin testing saja tanpa memutar semua list yang panjang, nyalakan baris di bawah: ---
-    # all_keywords = all_keywords[:2] 
-    
+
+    # Women & Kids
+    women_kids_keywords = [
+        "Sepeda MTB Wanita",
+        "Ladies Mountain Bike",
+        "Sepeda Balap Anak",
+        "Sepeda Lipat Anak",
+    ]
+
+    # E-Bike
+    ebike_keywords = [
+        "Sepeda Listrik MTB",
+        "E-MTB",
+        "Sepeda Lipat Elektrik",
+        "E-City Bike",
+    ]
+
+    # Usage Specific
+    usage_keywords = [
+        "Sepeda Touring",
+        "Sepeda Balap Endurance",
+        "Sepeda MTB Trail Full Suspension",
+        "Sepeda Lipat Murah 2 Jutaan",
+        "Sepeda MTB High-End",
+        "Road Bike Entry Level",
+        "Sepeda Balap di bawah 10 Juta",
+    ]
+
+    # Gabungkan SEMUA keyword tanpa filter
+    all_keywords = (
+        brand_category_keywords
+        + frame_keywords
+        + groupset_keywords
+        + brake_keywords
+        + women_kids_keywords
+        + ebike_keywords
+        + usage_keywords
+    )
+
+    # --- TIPS: Untuk testing cepat, nyalakan baris bawah ---
+    # all_keywords = all_keywords[:3]
+
+    # ── Inisialisasi Driver ───────────────────────────────────────
+    print("Mempersiapkan Google Chrome Driver...")
+    print("(Selenium Manager akan otomatis mendownload ChromeDriver yang sesuai)\n")
+
+    # Set headless=True jika ingin browser berjalan di background
+    driver = create_driver(headless=False)
+
     all_market_data = []
+    total_kw = len(all_keywords)
 
-    print(f"Mulai mengeksekusi {len(all_keywords)} keyword dari Shopee dan Tokopedia...")
+    print(f"Mulai mengeksekusi {total_kw} keyword dari Tokopedia...\n")
+    print("=" * 70)
 
-    for kw in all_keywords:
-        print(f"\n=== Mengambil data untuk keyword: '{kw}' ===")
-        
-        # 1. Scrape Shopee
-        df_shopee = scrape_shopee(kw, limit=20)
-        if df_shopee is not None and not df_shopee.empty:
-            all_market_data.append(df_shopee)
-            
-        time.sleep(2) # Jeda agar tidak terkena rate limit Shopee
-        
-        # 2. Scrape Tokopedia
-        df_tokopedia = scrape_tokopedia(kw, limit=20)
-        if df_tokopedia is not None and not df_tokopedia.empty:
-            all_market_data.append(df_tokopedia)
-            
-        time.sleep(3) # Jeda lebih lama untuk Tokopedia agar aman dari bot-block
+    try:
+        for idx, kw in enumerate(all_keywords, 1):
+            print(f"\n{'='*70}")
+            print(f"  [{idx}/{total_kw}] Keyword: '{kw}'")
+            print(f"{'='*70}")
 
-    # Pengecekan setelah loop selesai
+            # Scrape Tokopedia
+            try:
+                df_tokopedia = scrape_tokopedia(driver, kw, limit=20)
+                if df_tokopedia is not None and not df_tokopedia.empty:
+                    all_market_data.append(df_tokopedia)
+                    print(f"   [Tokopedia] +{len(df_tokopedia)} produk")
+            except Exception as e:
+                print(f"   [Tokopedia] GAGAL: {e}")
+
+            # Jeda acak antar keyword (anti-deteksi)
+            delay = random.uniform(3.0, 6.0)
+            time.sleep(delay)
+
+    except KeyboardInterrupt:
+        print("\nDihentikan paksa oleh pengguna (Ctrl+C).")
+
+    finally:
+        print("\nSelesai memproses. Menutup Browser...")
+        driver.quit()
+
+    # Post-Processing & Export
     if all_market_data:
-        # Menggabungkan semua list DataFrame menjadi satu DataFrame master
         master_df = pd.concat(all_market_data, ignore_index=True)
-        
+
         print(f"\nTotal akumulasi produk yang di-scrape: {len(master_df)}")
-        
-        # Hapus duplikat produk berjaga-jaga bila satu produk muncul di 2 keyword berbeda
-        master_df.drop_duplicates(subset=['URL'], keep='first', inplace=True)
+
+        # Deduplikasi berdasarkan URL
+        master_df.drop_duplicates(subset=["URL"], keep="first", inplace=True)
         print(f"Total produk setelah deduplikasi (unik): {len(master_df)}")
-        
-        # Mengurutkan berdasarkan Platform untuk kerapian
+
         master_df.sort_values(by="Platform", inplace=True)
-        
-        # Menyimpan DataFrame ke dalam format Excel (.xlsx)
+
         excel_filename = "Master_Bicycle_Market_Data.xlsx"
-        
         try:
             master_df.to_excel(excel_filename, index=False)
-            print(f"\n[SUKSES] Semua data berhasil digabungkan dan disimpan ke: {excel_filename}")
+            print(f"\n[SUKSES] Data disimpan ke: {excel_filename}")
+            print(f"Kolom: {list(master_df.columns)}")
         except ModuleNotFoundError:
-            print("\n[INFO] Kamu perlu meng-install 'openpyxl' untuk menyimpan ke format Excel. Jalankan: pip install openpyxl")
+            csv_filename = "Master_Bicycle_Market_Data.csv"
+            master_df.to_csv(csv_filename, index=False)
+            print(f"\n[SUKSES] Data disimpan ke: {csv_filename}")
+            print("(Install openpyxl untuk format Excel: pip install openpyxl)")
     else:
         print("\nTidak ada data yang berhasil ditarik.")
+        print("Tips: Pastikan Google Chrome terinstall dan koneksi internet stabil.")

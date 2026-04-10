@@ -1,140 +1,554 @@
-import requests
-import pandas as pd
+# -*- coding: utf-8 -*-
+# Tokopedia Scraper - Bicycle Market Benchmarking
+#
+# Flow:
+#   1. Buka halaman pencarian keyword
+#   2. Ambil semua href dari elemen <a> produk via Selenium (bukan BeautifulSoup)
+#      karena href di-generate JavaScript setelah render
+#   3. Klik pagination/muat lebih banyak untuk lanjut ke halaman berikutnya
+#   4. Buka setiap URL produk -> ekstrak data detail
+#   5. Return DataFrame
+
+import re
 import time
+import random
+import pandas as pd
+from bs4 import BeautifulSoup
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import TimeoutException, NoSuchElementException, StaleElementReferenceException
 
-def scrape_tokopedia(keyword, limit=50):
-    """
-    Fungsi untuk melakukan scraping data sepeda dari Tokopedia.
-    Tokopedia menggunakan GraphQL API untuk backend mereka. Script ini menargetkan endpoint tersebut.
-    CATATAN: Tokopedia memiliki sistem anti-bot yang cukup kuat. Header tertentu mungkin perlu diganti secara berkala.
-    """
-    print(f"Memulai scraping Tokopedia untuk keyword: {keyword}")
-    
-    url = "https://gql.tokopedia.com/graphql/SearchProductQueryV4"
-    
-    # Payload GraphQL berdasarkan struktur Tokopedia (bisa berubah sewaktu-waktu)
-    payload = [{
-        "operationName": "SearchProductQueryV4",
-        "variables": {
-            "params": f"device=desktop&navsource=&ob=23&page=1&q={keyword}&related=true&rows={limit}&safe_search=false&scheme=https&shipping=&source=search&srp_component_id=02.01.00.00&srp_page_id=&srp_page_title=&st=product&start=0&topads_bucket=true&unique_id=&user_addressId=&user_cityId=176&user_districtId=2274&user_id=&user_lat=&user_long=&user_postCode=&user_warehouseId=12210375&variants="
-        },
-        "query": "query SearchProductQueryV4($params: String!) {\n  ace_search_product_v4(params: $params) {\n    header {\n      totalData\n      totalDataText\n      processTime\n      responseCode\n      errorMessage\n      additionalParams\n      keywordProcess\n      componentId\n      __typename\n    }\n    data {\n      banner {\n        position\n        text\n        imageUrl\n        url\n        componentId\n        trackingOption\n        __typename\n      }\n      backendFilters\n      isQuerySafe\n      ticker {\n        text\n        query\n        componentId\n        trackingOption\n        __typename\n      }\n      redirection {\n        redirectUrl\n        departmentId\n        __typename\n      }\n      related {\n        position\n        trackingOption\n        relatedKeyword\n        otherRelated {\n          keyword\n          url\n          product {\n            id\n            name\n            price\n            imageUrl\n            rating\n            countReview\n            url\n            priceStr\n            shop {\n              id\n              name\n              url\n              isOfficial\n              isPowerBadge\n              __typename\n            }\n            __typename\n          }\n          __typename\n        }\n        __typename\n      }\n      suggestion {\n        currentKeyword\n        suggestion\n        suggestionCount\n        instead\n        insteadCount\n        query\n        text\n        componentId\n        trackingOption\n        __typename\n      }\n      products {\n        id\n        name\n        ads {\n          id\n          productClickUrl\n          productWishlistUrl\n          shopClickUrl\n          productViewUrl\n          __typename\n        }\n        badges {\n          title\n          imageUrl\n          show\n          __typename\n        }\n        category: departmentId\n        categoryBreadcrumb\n        categoryId\n        categoryName\n        countReview\n        customVideoURL\n        discountPercentage\n        gaKey\n        imageUrl\n        labelGroups {\n          position\n          title\n          type\n          url\n          __typename\n        }\n        originalPrice\n        price\n        priceRange\n        rating\n        ratingAverage\n        shop {\n          shopId: id\n          name\n          url\n          city\n          isOfficial\n          isPowerBadge\n          __typename\n        }\n        url\n        isWishlist\n        stock\n        isAdult\n        freeOngkir {\n          isActive\n          imageUrl\n          __typename\n        }\n        ribbon {\n          text\n          color\n          __typename\n        }\n        __typename\n      }\n      violation {\n        headerText\n        descriptionText\n        imageURL\n        ctaURL\n        ctaApplink\n        buttonText\n        buttonType\n        __typename\n      }\n      __typename\n    }\n    __typename\n  }\n}\n"
-    }]
-    
-    headers = {
-        "Origin": "https://www.tokopedia.com",
-        "Referer": f"https://www.tokopedia.com/search?st=product&q={keyword.replace(' ', '%20')}",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Content-Type": "application/json",
-        "Accept": "*/*"
-    }
 
+# Konstanta
+WAIT_TIMEOUT  = 15
+SCROLL_PAUSE  = 1.5
+MAX_PAGES     = 5
+DETAIL_DELAY  = (2.0, 4.0)
+
+
+# ══════════════════════════════════════════════════════════════════
+# BAGIAN 1: Kumpulkan URL dari elemen Selenium (bukan HTML mentah)
+# ══════════════════════════════════════════════════════════════════
+
+def _scroll_page(driver, times=5, pause=SCROLL_PAUSE):
+    """Scroll ke bawah untuk trigger lazy-load konten."""
+    last_h = driver.execute_script("return document.body.scrollHeight")
+    for _ in range(times):
+        driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+        time.sleep(pause)
+        new_h = driver.execute_script("return document.body.scrollHeight")
+        if new_h == last_h:
+            break
+        last_h = new_h
+
+
+def _extract_urls_via_selenium(driver):
+    """
+    Ambil href dari semua elemen <a> di halaman menggunakan Selenium.
+    Ini penting karena href di Tokopedia di-generate JS dan
+    tidak selalu tersedia di page_source mentah BeautifulSoup.
+    Kita filter URL yang mengarah ke halaman produk.
+    """
+    urls = set()
+
+    # Coba berbagai selector untuk kartu produk Tokopedia
+    card_selectors = [
+        "a[data-testid='lnkProductContainerProductCard']",
+        "[data-testid='spnSRPProdCard'] a[href]",
+        "[data-testid='divSRPContentProducts'] a[href]",
+        "a[href*='/p/']",
+    ]
+
+    for selector in card_selectors:
+        try:
+            elements = driver.find_elements(By.CSS_SELECTOR, selector)
+            for el in elements:
+                try:
+                    href = el.get_attribute("href")
+                    if href and len(href) > 10:
+                        clean = href.split("?")[0].split("#")[0]
+                        # Filter: harus URL tokopedia.com yang mengandung nama toko (/nama-toko/)
+                        if "tokopedia.com" in clean and clean.count("/") >= 4:
+                            urls.add(clean)
+                except StaleElementReferenceException:
+                    continue
+            if urls:
+                break  # sudah dapat URL, berhenti coba selector lain
+        except Exception:
+            continue
+
+    # Fallback: ambil semua <a href> yang mengandung tokopedia.com
+    if not urls:
+        try:
+            elements = driver.find_elements(By.TAG_NAME, "a")
+            for el in elements:
+                try:
+                    href = el.get_attribute("href") or ""
+                    if "tokopedia.com" in href and "/p/" in href:
+                        clean = href.split("?")[0]
+                        urls.add(clean)
+                except StaleElementReferenceException:
+                    continue
+        except Exception:
+            pass
+
+    return list(urls)
+
+
+def _go_to_next_page(driver):
+    """
+    Coba navigasi ke halaman berikutnya.
+    Tokopedia SRP menggunakan pagination bernomor — cari tombol angka/next.
+    Return True jika berhasil, False jika tidak ada.
+    """
+    next_selectors_css = [
+        "button[aria-label='Laman berikutnya']",
+        "a[aria-label='Laman berikutnya']",
+        "[data-testid='btnShopProductShowMore']",
+        "nav[aria-label*='pagination'] button:last-child",
+    ]
+    next_selectors_xpath = [
+        "//button[contains(., 'Muat Lebih Banyak')]",
+        "//button[@data-testid='srpPaginationNext']",
+        "//a[@aria-label='Laman berikutnya']",
+        "//button[@aria-label='Laman berikutnya']",
+        "//*[contains(@data-testid, 'btnLoadMore')]",
+    ]
+
+    for sel in next_selectors_css:
+        try:
+            btn = driver.find_element(By.CSS_SELECTOR, sel)
+            if btn.is_displayed() and btn.is_enabled():
+                driver.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
+                time.sleep(0.8)
+                btn.click()
+                time.sleep(3.5)
+                return True
+        except Exception:
+            continue
+
+    for xpath in next_selectors_xpath:
+        try:
+            btn = driver.find_element(By.XPATH, xpath)
+            if btn.is_displayed() and btn.is_enabled():
+                driver.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
+                time.sleep(0.8)
+                btn.click()
+                time.sleep(3.5)
+                return True
+        except Exception:
+            continue
+
+    return False
+
+
+def collect_product_urls(driver, keyword, max_pages=MAX_PAGES, url_limit=60):
+    """
+    Buka halaman pencarian, scroll, ambil URL produk via Selenium,
+    lalu navigasi ke halaman berikutnya hingga max_pages atau url_limit.
+    """
+    search_url = (
+        f"https://www.tokopedia.com/search?st=product"
+        f"&q={keyword.replace(' ', '%20')}"
+    )
+
+    print(f"  Membuka: {search_url}")
+    driver.get(search_url)
+
+    # Tunggu konten SRP muncul
     try:
-        response = requests.post(url, json=payload, headers=headers)
-        
-        if response.status_code != 200:
-            print(f"Gagal mengambil data. Status Code: {response.status_code}")
+        WebDriverWait(driver, WAIT_TIMEOUT).until(
+            EC.presence_of_element_located(
+                (By.CSS_SELECTOR,
+                 "[data-testid='divSRPContentProducts'],"
+                 "[data-testid='spnSRPProdCard'],"
+                 "a[href*='tokopedia']")
+            )
+        )
+        print("  [OK] Halaman pencarian berhasil dimuat.")
+    except TimeoutException:
+        print(f"  [WARN] Timeout - lanjut dengan konten yang ada...")
+
+    all_urls = set()
+
+    for page_num in range(1, max_pages + 1):
+        # Scroll dulu untuk lazy-load semua kartu produk
+        print(f"  Scrolling halaman {page_num}...")
+        _scroll_page(driver, times=6)
+
+        # Ambil URL dari elemen Selenium (bukan BeautifulSoup)
+        page_urls = _extract_urls_via_selenium(driver)
+        new_urls = set(page_urls) - all_urls
+        all_urls.update(new_urls)
+
+        print(f"  Halaman {page_num}: +{len(new_urls)} URL baru (total: {len(all_urls)})")
+
+        if len(all_urls) >= url_limit:
+            print(f"  Limit {url_limit} produk tercapai.")
+            break
+
+        # Coba ke halaman berikutnya
+        moved = _go_to_next_page(driver)
+        if not moved:
+            print(f"  Tidak ada halaman berikutnya, selesai di halaman {page_num}.")
+            break
+
+        # Scroll ke atas setelah pindah halaman agar konten baru ter-load
+        driver.execute_script("window.scrollTo(0, 0);")
+        time.sleep(2)
+
+    return list(all_urls)[:url_limit]
+
+
+# ══════════════════════════════════════════════════════════════════
+# BAGIAN 2: Ekstrak detail dari halaman produk
+# ══════════════════════════════════════════════════════════════════
+
+def _safe_text(soup, selectors):
+    """Coba beberapa selector, kembalikan teks pertama yang ditemukan."""
+    for sel in selectors:
+        try:
+            el = soup.select_one(sel)
+            if el:
+                txt = el.get_text(strip=True)
+                if txt:
+                    return txt
+        except Exception:
+            continue
+    return None
+
+
+def _parse_price(text):
+    """Rp 1.250.000 -> 1250000"""
+    if not text:
+        return 0
+    cleaned = re.sub(r"[^0-9]", "", str(text))
+    return int(cleaned) if cleaned else 0
+
+
+def _get_category(name):
+    """Tentukan kategori berdasarkan nama produk."""
+    n = name.lower()
+    if "mtb" in n or "gunung" in n or "mountain" in n or "trail" in n or "xc" in n:
+        return "MTB"
+    if "road" in n or "balap" in n or "endurance" in n or "aero" in n:
+        return "Road Bike"
+    if "gravel" in n:
+        return "Gravel"
+    if "lipat" in n or "seli" in n or "folding" in n:
+        return "Sepeda Lipat"
+    if "listrik" in n or "elektrik" in n or "e-bike" in n or "ebike" in n or "e-mtb" in n:
+        return "E-Bike"
+    if "hybrid" in n or "commuter" in n or "city" in n:
+        return "Hybrid/City"
+    if "touring" in n:
+        return "Touring"
+    if "anak" in n or "kids" in n or "junior" in n:
+        return "Sepeda Anak"
+    if "wanita" in n or "ladies" in n or "women" in n:
+        return "Sepeda Wanita"
+    return "General"
+
+
+# Daftar brand sepeda yang dikenal
+_KNOWN_BRANDS = [
+    # Brand Lokal Indonesia
+    ("Polygon",      ["polygon"]),
+    ("United",       ["united"]),
+    ("Thrill",       ["thrill"]),
+    ("Pacific",      ["pacific"]),
+    ("Genio",        ["genio"]),
+    ("Element",      ["element"]),
+    ("Exotic",       ["exotic"]),
+    ("Wimcycle",     ["wimcycle"]),
+    ("Wim Cycle",    ["wim cycle"]),
+    ("Sepeda Lipat", ["seli"]),   # generic seli brand
+    # Brand Internasional
+    ("Trek",         ["trek"]),
+    ("Giant",        ["giant"]),
+    ("Specialized",  ["specialized"]),
+    ("Scott",        ["scott"]),
+    ("Merida",       ["merida"]),
+    ("Cannondale",   ["cannondale"]),
+    ("Cube",         ["cube"]),
+    ("Brompton",     ["brompton"]),
+    ("Dahon",        ["dahon"]),
+    ("Tern",         ["tern"]),
+    ("Fuji",         ["fuji"]),
+    ("Marin",        ["marin"]),
+    ("Kona",         ["kona"]),
+    ("Transition",   ["transition"]),
+    ("Rocky Mountain", ["rocky mountain"]),
+    # Komponen
+    ("Shimano",      ["shimano"]),
+    ("SRAM",         ["sram"]),
+    ("Campagnolo",   ["campagnolo"]),
+    ("RockShox",     ["rockshox", "rock shox"]),
+    ("Fox",          ["fox suspension", "fox racing"]),
+]
+
+def _get_brand(name):
+    """Deteksi brand dari nama produk. Return nama brand atau 'Unknown'."""
+    n = name.lower()
+    for brand_name, keywords in _KNOWN_BRANDS:
+        for kw in keywords:
+            if kw in n:
+                return brand_name
+    return "Unknown"
+
+
+# Kata kunci yang menandakan AKSESORIS (bukan sepeda utuh)
+_ACCESSORY_KEYWORDS = [
+    "helm", "helmet", "jersey", "sarung tangan", "gloves",
+    "ban", "tyre", "tire", "inner tube", "ban dalam",
+    "pedal", "sadel", "saddle", "handlebar", "setang",
+    "rem", "brake", "kampas", "cable",
+    "shifter", "derailleur", "cassette", "sprocket", "chainring",
+    "chain", "rantai", "bottom bracket", "crankset", "crank",
+    "hub", "velg", "rim", "spoke", "jari-jari",
+    "fork", "garpu", "suspensi", "suspension",
+    "seat post", "seatpost", "stem", "headset",
+    "bottle", "botol", "cage", "lock", "kunci", "gembok",
+    "pompa", "pump", "lampu", "light", "bel", "bell",
+    "tas", "bag", "carrier", "rack", "keranjang",
+    "spakbor", "fender", "mudguard",
+    "grease", "pelumas", "oli", "lubricant",
+    "toolkit", "tool", "alat",
+    "stiker", "decal", "frame protector",
+    "computer", "speedometer", "gps",
+    "shoes", "sepatu", "cleats",
+    "bib", "short", "celana",
+    "kacamata", "glasses", "goggle",
+    "handlebar tape", "grip",
+    "water bottle", "hydration",
+]
+
+# Kata kunci yang memastikan ini SEPEDA
+_BICYCLE_KEYWORDS = [
+    "sepeda", "bicycle", "bike", "mtb", "roadbike", "road bike",
+    "seli", "fixie", "bmx", "frameset", "frame set",
+]
+
+def _get_product_type(name):
+    """
+    Tentukan apakah produk adalah 'Sepeda' atau 'Aksesoris Sepeda'.
+    Logika: cek keyword aksesoris dulu (lebih spesifik),
+    lalu keyword sepeda. Default ke 'Sepeda' jika tidak jelas.
+    """
+    n = name.lower()
+    for kw in _ACCESSORY_KEYWORDS:
+        if kw in n:
+            return "Aksesoris Sepeda"
+    for kw in _BICYCLE_KEYWORDS:
+        if kw in n:
+            return "Sepeda"
+    # Jika tidak ada keyword sepeda tapi ada kata terkait komponen
+    return "Sepeda"  # default: asumsikan sepeda (karena scraping keyword sepeda)
+
+
+def scrape_product_detail(driver, url):
+    """
+    Buka halaman produk dan ekstrak semua data yang dibutuhkan.
+    Mengembalikan dict atau None jika gagal.
+    """
+    try:
+        driver.get(url)
+
+        # Tunggu nama produk muncul
+        try:
+            WebDriverWait(driver, WAIT_TIMEOUT).until(
+                EC.presence_of_element_located(
+                    (By.CSS_SELECTOR,
+                     "[data-testid='lblPDPDetailProductName'], h1")
+                )
+            )
+        except TimeoutException:
+            pass
+
+        # Scroll sedikit supaya lazy-load elemen muncul
+        driver.execute_script("window.scrollBy(0, 500);")
+        time.sleep(1.5)
+        driver.execute_script("window.scrollBy(0, 500);")
+        time.sleep(1)
+
+        soup = BeautifulSoup(driver.page_source, "lxml")
+
+        # Nama Produk
+        name = _safe_text(soup, [
+            "[data-testid='lblPDPDetailProductName']",
+            "h1[class*='ProductTitle']",
+            "h1",
+        ])
+        if not name:
             return None
-            
-        data = response.json()
-        
-        # Mengekstrak list produk dari respons GraphQL
-        products = data[0].get("data", {}).get("ace_search_product_v4", {}).get("data", {}).get("products", [])
-        
-        if not products:
-            print("Tidak ada produk ditemukan atau diblokir oleh sistem.")
-            return None
-            
-        results = []
-        for item in products:
-            shop_info = item.get("shop", {})
-            product_name = item.get("name")
-            
-            # Harga dinormalisasi menghilangkan 'Rp' dan titik
-            price_current = int(item.get("price", "Rp0").replace("Rp", "").replace(".", "").strip())
-            
-            # Tokopedia tidak memberikan `total_sold` langsung melainkan rating dan review count di Search API
-            rating = float(item.get("ratingAverage", 0) if item.get("ratingAverage") != "" else 0)
-            review_count = int(item.get("countReview", 0))
-            
-            shop_location = shop_info.get("city", "Unknown Region")
-            official_store = "Yes" if shop_info.get("isOfficial", False) else "No"
-            
-            # Tokopedia terkadang memberi info diskon
-            discount = item.get("discountPercentage", 0)
-            
-            # Normalisasi Kategori Dasar (seperti shopee)
-            category = "General"
-            if "mtb" in product_name.lower() or "gunung" in product_name.lower():
-                category = "MTB"
-            elif "road" in product_name.lower() or "balap" in product_name.lower():
-                category = "Road Bike"
-            elif "gravel" in product_name.lower():
-                category = "Gravel"
-                
-            results.append({
-                "Platform": "Tokopedia",
-                "Product_Name": product_name,
-                "Category": category,
-                "Price_Current": price_current,
-                "Discount_Percent": discount,
-                "Total_Sold": "N/A", # Sering tertutup di search API (hanya bisa diambil per produk)
-                "Region": shop_location,
-                "Rating_Avg": rating,
-                "Review_Count": review_count,
-                "Official_Store_Status": official_store,
-                "URL": item.get("url")
-            })
-            
-        df = pd.DataFrame(results)
-        print(f"Berhasil mengekstrak {len(df)} produk dari Tokopedia.")
-        return df
+
+        # Harga saat ini
+        price_text = _safe_text(soup, [
+            "[data-testid='lblPDPDetailProductPrice']",
+            "[class*='price-value']",
+        ])
+        if not price_text:
+            for el in soup.find_all(string=re.compile(r"Rp")):
+                txt = str(el).strip()
+                if "Rp" in txt and re.search(r"\d{4,}", txt):
+                    price_text = txt
+                    break
+
+        price_current = _parse_price(price_text)
+
+        # Harga asli (sebelum diskon)
+        original_price_text = _safe_text(soup, [
+            "[data-testid='lblPDPDetailOriginalPrice']",
+            "del",
+            "s",
+        ])
+        price_original = _parse_price(original_price_text)
+
+        # Diskon %
+        discount_text = _safe_text(soup, [
+            "[data-testid='lblPDPDetailDiscountPercentage']",
+            "[class*='discount']",
+        ])
+        discount_pct = 0
+        if discount_text:
+            m = re.search(r"(\d+)", discount_text)
+            if m:
+                discount_pct = int(m.group(1))
+
+        # Rating
+        rating_text = _safe_text(soup, [
+            "[data-testid='lblPDPDetailProductRatingNumber']",
+        ])
+        rating = None
+        if rating_text:
+            m = re.search(r"(\d+(?:[.,]\d+)?)", rating_text)
+            if m:
+                try:
+                    rating = float(m.group(1).replace(",", "."))
+                except Exception:
+                    pass
+
+        # Jumlah ulasan
+        review_text = _safe_text(soup, [
+            "[data-testid='lblPDPDetailProductRatingCounter']",
+        ])
+        review_count = 0
+        if review_text:
+            m = re.search(r"(\d+)", review_text.replace(".", "").replace(",", ""))
+            if m:
+                review_count = int(m.group(1))
+
+        # Jumlah terjual
+        sold_text = _safe_text(soup, [
+            "[data-testid='lblPDPDetailProductSoldCounter']",
+        ])
+        if not sold_text:
+            for el in soup.find_all(string=re.compile(r"terjual", re.I)):
+                txt = str(el).strip()
+                if len(txt) < 40:
+                    sold_text = txt
+                    break
+
+        # Nama Toko
+        shop_name = _safe_text(soup, [
+            "[data-testid='llbPDPFooterShopName']",
+            "[class*='ShopName']",
+        ])
+
+        # Kota Toko
+        shop_city = _safe_text(soup, [
+            "[data-testid='lblPDPFooterShopLocation']",
+            "[class*='ShopLocation']",
+        ])
+
+        # Official Store
+        is_official = "No"
+        if soup.select_one("[data-testid='lblPDPFooterOfficialStoreBadge']"):
+            is_official = "Yes"
+        elif soup.find(string=re.compile(r"Official Store", re.I)):
+            is_official = "Yes"
+
+        # Kondisi
+        condition = _safe_text(soup, [
+            "[data-testid='lblPDPDetailCondition']",
+        ]) or "Baru"
+
+        # Stok
+        stock_text = _safe_text(soup, [
+            "[data-testid='lblPDPDetailProductStock']",
+        ])
+
+        return {
+            "Platform": "Tokopedia",
+            "Product_Name": name[:120],
+            "Brand": _get_brand(name),
+            "Product_Type": _get_product_type(name),
+            "Category": _get_category(name),
+            "Price_Current": price_current,
+            "Price_Original": price_original if price_original > 0 else price_current,
+            "Discount_Pct": discount_pct,
+            "Total_Sold": sold_text or "N/A",
+            "Stock_Info": stock_text or "N/A",
+            "Condition": condition,
+            "Rating_Avg": rating,
+            "Review_Count": review_count,
+            "Shop_Name": shop_name or "N/A",
+            "Region": shop_city or "N/A",
+            "Official_Store_Status": is_official,
+            "URL": url,
+        }
 
     except Exception as e:
-        print(f"Terjadi kesalahan: {e}")
+        print(f"    [ERROR] {url}: {e}")
         return None
 
-if __name__ == "__main__":
-    # 1. Brand-Focused Keywords
-    brand_keywords = [
-        "Polygon Official Store", "Sepeda Polygon", "United Bike Official", "Sepeda United",
-        "Thrill Bicycle", "Sepeda Thrill", "Pacific Bike", "Sepeda Pacific",
-        "Genio Bike", "Sepeda Genio", "Element Bike", "Sepeda Element",
-        "Trek Bicycle", "Specialized Bike", "Giant Bike"
-    ]
-    
-    # 2. Category-Specific Keywords
-    category_keywords = [
-        "Sepeda Gunung", "Sepeda MTB XC", "Sepeda MTB Trail", "Sepeda Hardtail",
-        "Sepeda Balap", "Road Bike Carbon", "Road Bike Disc Brake", "Endurance Road Bike",
-        "Sepeda Lipat", "Seli 20 inch", "Sepeda Lipat Alloy",
-        "Sepeda Gravel", "Sepeda Hybrid", "Commuter Bike"
-    ]
-    
-    # 3. Specification-Driven Keywords
-    spec_keywords = [
-        "Sepeda Frame Carbon", "Sepeda Frame Chromoly",
-        "Sepeda 12 Speed", "Sepeda Shimano Deore", "Sepeda Shimano 105", "Sepeda SRAM Eagle",
-        "Sepeda Hydraulic Disc Brake"
-    ]
-    
-    # 4. Segment & Niche Keywords
-    niche_keywords = [
-        "Sepeda Anak Lightweight", "Sepeda Wanita", "Ladies Bike",
-        "E-Bike", "Sepeda Listrik Pedal Assist", "Frame Set Sepeda"
-    ]
-    
-    # Gabungkan semua keyword
-    keywords = brand_keywords + category_keywords + spec_keywords + niche_keywords
-    
-    all_data = []
-    for kw in keywords:
-        df_result = scrape_tokopedia(kw, limit=20)
-        if df_result is not None:
-            all_data.append(df_result)
-        time.sleep(2) # Jeda agar tidak terkena rate limit/bot block
-        
-    if all_data:
-        final_df = pd.concat(all_data, ignore_index=True)
-        final_df.to_csv("tokopedia_market_data.csv", index=False)
-        print("Data berhasil disimpan ke tokopedia_market_data.csv")
+
+# ══════════════════════════════════════════════════════════════════
+# BAGIAN 3: Fungsi utama
+# ══════════════════════════════════════════════════════════════════
+
+def scrape_tokopedia(driver, keyword, limit=60):
+    """
+    Scrape Tokopedia:
+      1. Kumpulkan URL produk dari halaman pencarian via Selenium
+      2. Navigasi halaman berikutnya (pagination)
+      3. Buka tiap URL produk -> ekstrak data detail
+      4. Return DataFrame
+    """
+    print(f"\nScraping Tokopedia: '{keyword}'")
+    print("-" * 60)
+
+    # Step 1: Kumpulkan URL produk
+    print("[Step 1] Mengumpulkan URL produk via Selenium...")
+    product_urls = collect_product_urls(driver, keyword,
+                                        max_pages=MAX_PAGES,
+                                        url_limit=limit)
+
+    if not product_urls:
+        print("  Tidak ada URL produk yang ditemukan.")
+        return pd.DataFrame()
+
+    print(f"\n  Total URL dikumpulkan: {len(product_urls)}")
+
+    # Step 2: Buka tiap halaman produk
+    print(f"\n[Step 2] Memproses {len(product_urls)} halaman produk...")
+    results = []
+
+    for idx, url in enumerate(product_urls, 1):
+        print(f"  [{idx}/{len(product_urls)}] {url[:80]}")
+
+        row = scrape_product_detail(driver, url)
+        if row:
+            results.append(row)
+            price_fmt = f"Rp {row['Price_Current']:,}" if row['Price_Current'] else "N/A"
+            print(f"    [OK] {row['Product_Name'][:55]} | {price_fmt}")
+        else:
+            print(f"    [SKIP] Gagal ekstrak data")
+
+        # Jeda random antar produk
+        time.sleep(random.uniform(*DETAIL_DELAY))
+
+    df = pd.DataFrame(results)
+    print(f"\n[DONE] {len(df)} produk berhasil diambil untuk '{keyword}'.")
+    return df
