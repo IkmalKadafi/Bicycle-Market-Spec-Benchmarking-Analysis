@@ -227,19 +227,44 @@ def _parse_price(text):
     return int(cleaned) if cleaned else 0
 
 
+def _parse_sold_count(text):
+    """
+    Ubah teks jumlah terjual jadi format numerik murni.
+    Contoh: '10 terjual' -> 10, '1,5 rb terjual' -> 1500, '10 rb+ terjual' -> 10000
+    """
+    if not text or text == "N/A":
+        return 0
+    t = text.lower().replace("+", "")
+    m = re.search(r'(\d+(?:[.,]\d+)?)', t)
+    if not m:
+        return 0
+    
+    # Ekstrak angka (Ganti koma jadi titik untuk format float)
+    num_str = m.group(1).replace(',', '.')
+    try:
+        val = float(num_str)
+        if 'rb' in t or 'k' in t:
+            val *= 1000
+        elif 'jt' in t:
+            val *= 1000000
+        return int(val)
+    except ValueError:
+        return 0
+
+
 def _get_category(name):
     """Tentukan kategori berdasarkan nama produk."""
     n = name.lower()
+    if "listrik" in n or "elektrik" in n or "e-bike" in n or "ebike" in n or "e-mtb" in n:
+        return "Listrik"
     if "mtb" in n or "gunung" in n or "mountain" in n or "trail" in n or "xc" in n:
-        return "MTB"
+        return "MTB/Gunung"
     if "road" in n or "balap" in n or "endurance" in n or "aero" in n:
-        return "Road Bike"
+        return "Roadbike/Balap"
+    if "lipat" in n or "seli" in n or "folding" in n:
+        return "Lipat/Folding"
     if "gravel" in n:
         return "Gravel"
-    if "lipat" in n or "seli" in n or "folding" in n:
-        return "Sepeda Lipat"
-    if "listrik" in n or "elektrik" in n or "e-bike" in n or "ebike" in n or "e-mtb" in n:
-        return "E-Bike"
     if "hybrid" in n or "commuter" in n or "city" in n:
         return "Hybrid/City"
     if "touring" in n:
@@ -257,7 +282,7 @@ _KNOWN_BRANDS = [
     ("Polygon",      ["polygon"]),
     ("United",       ["united"]),
     ("Thrill",       ["thrill"]),
-    ("Pacific",      ["pacific"]),
+    ("Pacific",      ["pacific", "pasific"]),
     ("Genio",        ["genio"]),
     ("Element",      ["element"]),
     ("Exotic",       ["exotic"]),
@@ -456,11 +481,29 @@ def scrape_product_detail(driver, url):
             "[class*='ShopName']",
         ])
 
-        # Kota Toko
-        shop_city = _safe_text(soup, [
-            "[data-testid='lblPDPFooterShopLocation']",
-            "[class*='ShopLocation']",
-        ])
+        # Kota Toko (Lokasi_Toko)
+        shop_city = "Unknown"
+        # 1. Cari via data shop city di dalam cache script GraphQL (Akurat)
+        match1 = re.search(r'"shop"\s*:\s*\{[^}]*"city"\s*:\s*"([^"]+)"', driver.page_source)
+        if match1:
+            shop_city = match1.group(1)
+        else:
+            match2 = re.search(r'"shopLocation"\s*:\s*"([^"]+)"', driver.page_source)
+            if match2:
+                shop_city = match2.group(1)
+            else:
+                # 2. Cari dari info pengiriman di halaman "Dikirim dari Kota/Kab"
+                for p in soup.find_all(['p', 'span', 'b', 'div']):
+                    text = p.get_text(strip=True)
+                    if 'Dikirim dari' in text:
+                        b_tag = p.find_next('b') or p.find('b')
+                        if b_tag:
+                            shop_city = b_tag.get_text(strip=True)
+                            break
+                        clean = text.replace('Dikirim dari', '').strip()
+                        if len(clean) < 30 and len(clean) > 3:
+                            shop_city = clean
+                            break
 
         # Official Store
         is_official = "No"
@@ -489,12 +532,13 @@ def scrape_product_detail(driver, url):
             "Price_Original": price_original if price_original > 0 else price_current,
             "Discount_Pct": discount_pct,
             "Total_Sold": sold_text or "N/A",
+            "Total_Sold_Numeric": _parse_sold_count(sold_text),
             "Stock_Info": stock_text or "N/A",
             "Condition": condition,
             "Rating_Avg": rating,
             "Review_Count": review_count,
             "Shop_Name": shop_name or "N/A",
-            "Region": shop_city or "N/A",
+            "Lokasi_Toko": shop_city or "N/A",
             "Official_Store_Status": is_official,
             "URL": url,
         }
